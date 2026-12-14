@@ -76,6 +76,7 @@ ol{margin:0;padding-left:20px}li{margin:2px 0}
  <div><label class="t">Poziom</label><div class="seg" data-k="level"><button data-v="easy">Melodia</button><button data-v="full">Pełne akordy</button></div></div>
  <div><label class="t">Tryb</label><div class="seg" data-k="mode"><button data-v="wait">Czekam na Ciebie</button><button data-v="tempo">W tempie</button></div></div>
  <div><label class="t" for="tempo">Tempo <b id="tempoV"></b></label><input id="tempo" type="range" min="30" max="100" step="5"></div>
+ <label class="note"><input type="checkbox" id="handsOn"> Dłonie na klawiaturze</label>
  <button class="go" id="start">Ćwicz z mikrofonem</button>
  <button class="go" id="listen">Posłuchaj</button>
 </div>
@@ -152,7 +153,7 @@ for(let i=0;i<notes.length;){
 
 // settings and stars (this browser only)
 const store={get(k,d){try{return JSON.parse(localStorage.getItem(k))??d}catch{return d}},set(k,v){try{localStorage.setItem(k,JSON.stringify(v))}catch{}}};
-const S=Object.assign({part:0,hand:'R',level:'easy',mode:'wait',tempo:60,sens:5,sim:false},store.get('mgr-settings',{}));
+const S=Object.assign({part:0,hand:'R',level:'easy',mode:'wait',tempo:60,sens:5,sim:false,hands:true},store.get('mgr-settings',{}));
 S.part=Math.min(S.part,secs.length-1);
 const stars=store.get('mgr-stars',{});
 const save=()=>store.set('mgr-settings',S);
@@ -172,6 +173,7 @@ $('tempo').value=S.tempo;$('tempoV').textContent=S.tempo+'%';
 $('tempo').oninput=e=>{S.tempo=+e.target.value;$('tempoV').textContent=S.tempo+'%';save()};
 $('sens').value=S.sens;$('sensV').textContent=S.sens;
 $('sens').oninput=e=>{S.sens=+e.target.value;$('sensV').textContent=S.sens;save()};
+$('handsOn').checked=S.hands;$('handsOn').onchange=e=>{S.hands=e.target.checked;save()};
 $('sim').checked=S.sim;$('sim').onchange=e=>{S.sim=e.target.checked;save()};
 
 // ---------- steps of the chosen part ----------
@@ -187,7 +189,44 @@ function buildSteps(){
   if(l.length)keep.push(l.reduce((a,b)=>a.m<b.m?a:b));
   st.notes=keep;
  }
- return steps.filter(s=>s.notes.length);
+ const out=steps.filter(s=>s.notes.length);fingering(out);return out;
+}
+
+// ---------- fingering: where each hand sits and which finger takes which key ----------
+// A hand position b = the white key under the leftmost finger (RH thumb, LH little finger). The hand stays put while the
+// notes fit; long fingers stretch one key past a 5-key span on each side before the hand has to move.
+const WI=[];for(let m=0,w=0;m<128;m++){WI[m]=isBlack(m)?w-.5:w;if(!isBlack(m))w++} // white-key index, black keys in between
+const slot=(h,b,f)=>h==='R'?b+f-1:b+5-f;
+function fingering(steps){
+ for(const h of ['R','L']){
+  let b=null;const at=[];
+  for(const st of steps){
+   const ns=st.notes.filter(n=>n.h===h).sort((a,c)=>a.m-c.m);
+   if(!ns.length){at.push(null);continue}
+   const lo=WI[ns[0].m],hi=WI[ns.at(-1).m];
+   const fits=(x,s)=>x!=null&&lo>=x-s&&hi<=x+4+s;
+   if(!fits(b,1)){ // move as little as possible, with the least stretch; long fingers reach a ninth (s=2)
+    let nb=null;for(let s=0;s<=2&&nb==null;s++){const a=Math.ceil(hi-4-s),z=Math.floor(lo+s);
+     if(a<=z)nb=b==null?Math.round((a+z)/2):Math.min(Math.max(b,a),z)}
+    if(nb==null){ // wider than a ninth (a rolled chord in the transcription): sit where most of its notes are in reach
+     let n0=-1;for(let x=Math.floor(lo);x<=Math.ceil(hi-4);x++){const c=ns.filter(n=>WI[n.m]>=x-2&&WI[n.m]<=x+6).length;if(c>n0){n0=c;nb=x}}
+    }
+    b=nb;
+   }
+   // notes low->high take fingers in keyboard order, each as close to its natural key as possible (thumb avoids black keys);
+   // notes out of reach get no finger: their keys still light up from the falling blocks
+   const rs=ns.filter(n=>WI[n.m]>=b-2&&WI[n.m]<=b+6);
+   const order=h==='R'?[1,2,3,4,5]:[5,4,3,2,1],k=Math.min(rs.length,5);let best=null;
+   const pick=(i,j,cost,acc)=>{if(i===k){if(!best||cost<best.cost)best={cost,acc:acc.slice()};return}
+    for(let q=j;q<=5-(k-i);q++){const f=order[q],m=rs[i].m;acc.push(f);pick(i+1,q+1,cost+Math.abs(slot(h,b,f)-WI[m])+(f===1&&isBlack(m)?.8:0),acc);acc.pop()}};
+   pick(0,0,0,[]);
+   const fing=new Map();best.acc.forEach((f,i)=>fing.set(f,rs[i]));
+   at.push({b,fing});
+  }
+  // steps without this hand keep it where it was (or where it goes first)
+  let last=at.find(Boolean);
+  steps.forEach((st,i)=>{if(at[i])last=at[i];(st.pos||(st.pos={}))[h]=at[i]||(last&&{b:last.b,fing:new Map()})});
+ }
 }
 
 // ---------- audio ----------
@@ -367,7 +406,7 @@ function layout(w){
 }
 function keyAt(x,y,kbY){for(const k of keys.filter(k=>k.black))if(x>=k.x&&x<k.x+k.w&&y<kbY+(cv.clientHeight-kbY)*.62)return k.m;for(const k of keys)if(!k.black&&x>=k.x&&x<k.x+k.w)return k.m;return null}
 cv.addEventListener('pointerdown',e=>{const r=cv.getBoundingClientRect(),kbY=r.height-kbH(r.height);if(e.clientY-r.top<kbY)return;const m=keyAt(e.clientX-r.left,e.clientY-r.top,kbY);if(m!=null)pressed(m,performance.now()/1000)});
-const kbH=h=>Math.min(170,h*.27);
+const kbH=h=>S.hands?Math.min(220,h*.36):Math.min(170,h*.27); // hands on: taller keys so the fingers have room
 function rr(x,y,w,h,r){cx.beginPath();cx.roundRect?cx.roundRect(x,y,w,h,r):cx.rect(x,y,w,h)}
 function draw(now){
  const dpr=devicePixelRatio||1,w=cv.clientWidth,h=cv.clientHeight;
@@ -408,6 +447,7 @@ function draw(now){
   rr(k.x,hitY,k.w,kb*.62,3);cx.fill();
   if(t){cx.fillStyle='#fff';cx.font='700 11px system-ui';cx.fillText(nm(k.m),k.x+k.w/2,hitY+kb*.62-6)}
  }
+ drawHands(now,hitY,h,ww,kb);
  // hand zones over the keyboard while nothing is playing
  if(!G)for(const [h,r] of Object.entries(zone)){
   const ks=keys.filter(k=>k.m>=r.lo&&k.m<=r.hi);if(!ks.length)continue;
@@ -419,13 +459,54 @@ function draw(now){
  $('meter').firstChild.style.width=Math.min(100,level*400)+'%';
  $('heard').textContent=heardTop?full(heardTop):'–';
 }
+// ---------- hands seen from above: fingers lie on the keys of the step to play now, numbered 1 (thumb) to 5 ----------
+const handSt={R:{},L:{}},hc=document.createElement('canvas'),hx=hc.getContext('2d');let handT=0;
+function activeStep(){
+ if(G?.kind==='wait')return G.steps[G.idx]||G.steps.at(-1);
+ const list=G?G.steps:idleSteps;return list.find(s=>s.t>=view-.03)||list.at(-1);
+}
+function drawHands(now,hitY,h,ww,kb){
+ const dt=Math.min(.1,now-handT);handT=now;
+ const st=S.hands&&activeStep();if(!st?.pos)return;
+ const w0=keys.find(k=>!k.black),xs=s=>w0.x+(s-WI[w0.m])*ww+ww/2; // centre of the white key at index s
+ const a=1-Math.exp(-dt*12);
+ for(const hd of ['R','L']){
+  const p=st.pos[hd];if(!p||(S.hand!=='B'&&S.hand!==hd))continue;
+  const s=handSt[hd],tips=[];
+  for(let f=1;f<=5;f++){
+   const n=p.fing.get(f),k=n&&keys.find(k=>k.m===n.m);
+   const tx=k?k.x+k.w/2:xs(slot(hd,p.b,f)),ty=k?(k.black?hitY+kb*.42:hitY+kb*.7):hitY+kb*(f===1?.9:.8);
+   const q=s[f]||(s[f]={x:tx,y:ty});q.x+=(tx-q.x)*a;q.y+=(ty-q.y)*a;tips.push({f,x:q.x,y:q.y,play:!!k,k});
+  }
+  // knuckles sit below the keys, spread a little tighter than the fingertips; the palm runs off the bottom edge
+  const cxh=(xs(slot(hd,p.b,2))+xs(slot(hd,p.b,5)))/2,c=s.c=(s.c??cxh)+(cxh-(s.c??cxh))*a,dir=hd==='R'?1:-1;
+  const knY=h+kb*.18,col=hd==='R'?'#f0b94a':'#6cb6ff';
+  // skin is drawn opaque on its own layer, then laid over the keys half-transparent (no darker overlaps)
+  const dpr=devicePixelRatio||1;if(hc.width!==cv.width||hc.height!==cv.height){hc.width=cv.width;hc.height=cv.height}
+  hx.setTransform(dpr,0,0,dpr,0,0);hx.clearRect(0,0,cv.width,cv.height);hx.fillStyle=hx.strokeStyle='#e9b796';hx.lineCap='round';
+  for(const [col2,grow] of [['#7a4a33',3],['#e9b796',0]]){ // dark rim first, then the skin: the hand reads on white and black keys
+  hx.fillStyle=hx.strokeStyle=col2;hx.beginPath();hx.ellipse(c,h+kb*.55,ww*2.3+grow,kb*.5+grow,0,0,7);hx.fill();
+  for(const t of tips){
+   const bx=t.f===1?c-dir*ww*2.2:c+dir*(t.f-3.5)*ww*.86,by=t.f===1?h+kb*.2:knY;
+   hx.lineWidth=ww*(t.f===1?.72:t.f===5?.54:.62)+grow*2;hx.beginPath();hx.moveTo(bx,by);hx.lineTo(t.x,t.y);hx.stroke();
+  }}
+  cx.save();cx.globalAlpha=.72;cx.drawImage(hc,0,0,cv.clientWidth,h);cx.globalAlpha=1;cx.textAlign='center';cx.textBaseline='middle';cx.font=`700 ${Math.max(11,Math.min(16,ww*.42))}px system-ui`;
+  for(const t of tips){
+   const r=Math.max(8,Math.min(13,ww*.32));cx.beginPath();cx.arc(t.x,t.y,r,0,7);
+   cx.fillStyle=t.play?col:'#1a1820cc';cx.fill();cx.lineWidth=1.5;cx.strokeStyle=t.play?'#1a1405':col;cx.stroke();
+   cx.fillStyle=t.play?'#1a1405':col;cx.fillText(t.f,t.x,t.y+.5);
+  }
+  cx.restore();
+ }
+ cx.textBaseline='bottom';
+}
 let idleSteps=[];
 const _idle=idle;idle=function(){_idle();idleSteps=buildSteps()};
 let last=performance.now()/1000;
 function loop(){const now=performance.now()/1000,dt=Math.min(.1,now-last);last=now;analyse(now);update(now,dt);draw(now);requestAnimationFrame(loop)}
 renderParts();idle();loop();
 // test hook (used to check the app without a piano)
-window.__piano={secs,notes,get G(){return G},onsets:()=>onsets,score:()=>score};
+window.__piano={secs,notes,S,buildSteps,slot,WI,get G(){return G},onsets:()=>onsets,score:()=>score};
 }
 </script>
 </body>
