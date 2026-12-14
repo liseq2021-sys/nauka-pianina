@@ -269,7 +269,10 @@ function micMsg(t,bad){$('micState').textContent=t;$('micState').style.color=bad
 
 // ---------- pitch detection: harmonic sum per piano key, onset = sudden rise ----------
 const LO=28,HI=100;
-const score=new Float32Array(128),hist=[]; // recent score snapshots with their time
+const score=new Float32Array(128),raw=new Float32Array(128),hist=[]; // recent score snapshots with their time
+// soft onset: a key that just got louder, without the threshold, local-peak and octave rules. In a chord the quieter inner
+// notes and octaves often never make a clean onset of their own; a soft onset counts only next to a real one of the same chord
+const softOn=new Float64Array(128);
 const lastOn=new Float64Array(128);let onsets=[],prevT=0;let heardTop=null,level=0;
 function analyse(now){
  if(!an)return;
@@ -290,8 +293,8 @@ function analyse(now){
   // fundamental and drop it when it is just the 2nd/3rd partial of a louder key an octave or a twelfth below.
   // Bass: the fundamental is weak in a phone mic, so the 2nd and 3rd partials must both be there.
   const f0=440*2**((m-69)/12);
-  if(m<48)score[m]=Math.min(peak(2*f0),peak(3*f0));
-  else{const p=peak(f0);score[m]=p<.5*peak(f0/2)||p<.3*peak(f0/3)?0:p}
+  if(m<48)score[m]=raw[m]=Math.min(peak(2*f0),peak(3*f0));
+  else{const p=raw[m]=peak(f0);score[m]=p<.5*peak(f0/2)||p<.3*peak(f0/3)?0:p}
  }
  while(hist.length>1&&now-hist[1].t>=.1)hist.shift();
  const thr=1500/S.sens,thrBass=750/S.sens,old=hist.length&&now-hist[0].t>=.05?hist[0].s:new Float32Array(128); // the scores ~100 ms ago
@@ -304,7 +307,11 @@ function analyse(now){
   if(v>best){best=v;heardTop=m}
   if(v>old[m]*1.5&&now-lastOn[m]>.25){lastOn[m]=now;onsets.push({m,t:prevT?(now+prevT)/2:now})} // struck between the last frame and this one
  }
- hist.push({t:now,s:score.slice()});prevT=now;
+ const oldR=hist.length&&now-hist[0].t>=.05?hist[0].r:null;
+ if(oldR)for(let m=LO;m<=HI;m++){ // the key thump lifts every key for a moment: a soft onset still has to be a narrow string partial
+  if(raw[m]<(m<48?thrBass:thr)*.4||raw[m]<=oldR[m]*1.5||now-softOn[m]<=.25)continue;
+  const f0=440*2**((m-69)/12);if((m<48?Math.min(contrast(2*f0),contrast(3*f0)):contrast(f0))>=20)softOn[m]=now}
+ hist.push({t:now,s:score.slice(),r:raw.slice()});prevT=now;
  if(onsets.length>200)onsets=onsets.slice(-100);
 }
 function pressed(m,now){ // a click on the on-screen keyboard counts as playing
@@ -336,6 +343,11 @@ function begin(kind){
 }
 function stop(){if(G)G=null;$('stop').hidden=true;$('skip').hidden=true;idle()}
 function related(a,b){return [0,12,19,24,28,31,34,36].includes(Math.abs(a-b))} // the key itself or its 2nd-8th partial
+// a lower key of the same step rings this one as a partial (owner's Yamaha: up to 0.96 of its own level), so a soft onset proves nothing
+const partialOf=(n,s)=>s.notes.some(x=>x.m<n.m&&related(n.m,x.m));
+// the upper key of an octave in one hand: the mic cannot tell it from the lower key's 2nd partial and the detector drops it,
+// so such a chord could never pass; it rides on its lower key instead (shortcut: a missing octave doubling is not caught)
+const octaveOf=(n,s)=>s.notes.find(x=>x.h===n.h&&n.m-x.m===12);
 function update(now,dt){
  if(!G)return;
  const st=G.steps[G.idx];
@@ -343,17 +355,19 @@ function update(now,dt){
   if(!st)return finish();
   view+=(st.t-.15-view)*(1-Math.exp(-dt*7));
   if(S.sim&&now-G.stepStart>.45&&now-(st.simAt||-9)>1.5){st.simAt=now;ensureAC();for(const n of st.notes)voice(simBus,n.m,ac.currentTime,.4,.5)}
-  const fresh=onsets.filter(o=>o.t>=G.stepStart-.12);
+  const fresh=onsets.filter(o=>o.t>=G.stepStart-.12&&!o.spent); // spent: it completed the previous step, a repeated key must be struck again
   // two expected keys a semitone apart sound like one to the detector: either of them counts for both
   const heard=m=>fresh.some(o=>o.m===m);
-  const done=G.skip||st.notes.every(n=>heard(n.m)||st.notes.some(x=>Math.abs(x.m-n.m)===1&&heard(x.m)));G.skip=false;
+  // a chord counts once one of its keys made a real onset and every other key a real or a soft one
+  const struck=fresh.some(o=>st.notes.some(n=>related(n.m,o.m)));
+  const done=G.skip||struck&&st.notes.every(n=>heard(n.m)||octaveOf(n,st)||softOn[n.m]>G.stepStart&&softOn[n.m]-(G.softAt?.[n.m]||0)>.35&&!partialOf(n,st)||st.notes.some(x=>Math.abs(x.m-n.m)===1&&heard(x.m)));G.skip=false;
   for(const o of fresh){if(o.judged)continue;
    const ok=st.notes.some(n=>related(n.m,o.m))||(G.steps[G.idx-1]?.notes.some(n=>related(n.m,o.m)));
    if(ok){if(st.notes.some(n=>n.m===o.m))flash.set(o.m,{c:'ok',until:now+.35});o.judged=true}
    else if(o.m<48)o.judged=true; // shortcut: a phone mic hears key thumps as bass ghosts, so a stray bass note is not a mistake; revisit with a left-hand recording
    else if(now-o.t>.12){o.judged=true;G.errors++;flash.set(o.m,{c:'bad',until:now+.4})} // wait a moment: the right note may follow
   }
-  if(done){for(const n of st.notes)G.judged.add(n);G.hits+=st.notes.length;G.idx++;G.stepStart=now}
+  if(done){for(const n of st.notes)G.judged.add(n);G.hits+=st.notes.length;G.idx++;G.stepStart=now;G.softAt=softOn.slice();for(const o of fresh)o.spent=true} // the last chord's own soft onsets
   const nx=G.steps[G.idx];
   $('prompt').innerHTML=nx?`${nx.notes.length>1?'Zagraj razem: ':'Zagraj: '}${nx.notes.map(n=>full(n.m)).join(' + ')}<small>krok ${G.idx+1} z ${G.steps.length}${G.errors?` · pomyłki: ${G.errors}`:''}</small>`:'';
  }else{ // tempo or listen: the song runs at the chosen tempo
@@ -365,6 +379,10 @@ function update(now,dt){
    const hit=onsets.find(o=>!o.used&&o.m===n.m&&Math.abs(G.songAt(o.t)-n.t)<.35);
    if(hit){hit.used=true;G.judged.add(n);G.hits++;flash.set(n.m,{c:'ok',until:now+.3})}
    else if(T>n.t+.45){G.judged.add(n);n.miss=true}
+  }
+  if(G.kind==='tempo')for(const s of G.steps){ // same chord rule in tempo: one key hit, the rest of the chord with soft onsets
+   if(Math.abs(T-s.t)>.5||!s.notes.some(n=>G.judged.has(n)&&!n.miss))continue;
+   for(const n of s.notes){const lo=octaveOf(n,s);if(!G.judged.has(n)&&(lo?G.judged.has(lo)&&!lo.miss:softOn[n.m]&&!partialOf(n,s)&&Math.abs(G.songAt(softOn[n.m])-n.t)<.35)){G.judged.add(n);G.hits++;flash.set(n.m,{c:'ok',until:now+.3})}}
   }
   const left=all.length-G.judged.size;
   $('prompt').innerHTML=G.kind==='listen'?`Słuchaj i patrz na klocki<small>tempo ${S.tempo}%</small>`:`Graj w rytm<small>trafione ${G.hits} z ${all.length}</small>`;
@@ -506,7 +524,7 @@ let last=performance.now()/1000;
 function loop(){const now=performance.now()/1000,dt=Math.min(.1,now-last);last=now;analyse(now);update(now,dt);draw(now);requestAnimationFrame(loop)}
 renderParts();idle();loop();
 // test hook (used to check the app without a piano)
-window.__piano={secs,notes,S,buildSteps,slot,WI,get G(){return G},onsets:()=>onsets,score:()=>score};
+window.__piano={secs,notes,S,buildSteps,slot,WI,voice,raw,softOn,analyse,update,get simBus(){return simBus},get ac(){return ac},get G(){return G},onsets:()=>onsets,score:()=>score};
 }
 </script>
 </body>
