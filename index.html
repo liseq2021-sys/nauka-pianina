@@ -213,8 +213,14 @@ function analyse(now){
  let rms=0;for(let i=0;i<tbuf.length;i+=4)rms+=tbuf[i]*tbuf[i];level=Math.sqrt(rms/(tbuf.length/4));
  const bw=ac.sampleRate/an.fftSize,top=Math.min(fbuf.length,Math.round(5000/bw));
  for(let i=1;i<top;i++)lin[i]=10**(fbuf[i]/20);
- const srt=lin.slice(2,top).sort();const floor=Math.max(srt[srt.length>>1],3e-5); // ~-90 dB: a silent input is not a zero floor
+ // ~-120 dB: only keeps digital silence from being a zero floor. A phone mic's real hiss is ~5e-7; a higher clamp made the
+ // score depend on how loud the phone hears the piano, and quiet high notes fell under the threshold
+ const srt=lin.slice(2,top).sort();const floor=Math.max(srt[srt.length>>1],1e-6);
  const peak=f=>{const lo=Math.max(1,Math.floor(f*.985/bw)),hi=Math.ceil(f*1.015/bw);let mx=0;for(let b=lo;b<=hi;b++)if(lin[b]>mx)mx=lin[b];return mx/floor};
+ const ring=[];
+ const contrast=f=>{ // a string partial is a narrow spike; a key thump lifts its surroundings too. Ring = 6-12 % away, past the window's main lobe
+  ring.length=0;for(let b=Math.floor(f*.88/bw);b<=Math.floor(f*.94/bw);b++)ring.push(lin[b]);for(let b=Math.floor(f*1.06/bw);b<=Math.floor(f*1.12/bw);b++)ring.push(lin[b]);
+  ring.sort((a,b)=>a-b);return peak(f)*floor/Math.max(ring[ring.length>>1],floor*.5)};
  for(let m=LO;m<=HI;m++){
   // from C3 up the fundamental is loud and the 2nd partial can be almost gone (owner's Yamaha: E4 at 187 vs 7), so score the
   // fundamental and drop it when it is just the 2nd/3rd partial of a louder key an octave or a twelfth below.
@@ -224,11 +230,13 @@ function analyse(now){
   else{const p=peak(f0);score[m]=p<.5*peak(f0/2)||p<.3*peak(f0/3)?0:p}
  }
  while(hist.length>1&&now-hist[1].t>=.1)hist.shift();
- const thr=300/S.sens,thrBass=150/S.sens,old=hist.length&&now-hist[0].t>=.05?hist[0].s:new Float32Array(128); // the scores ~100 ms ago
+ const thr=1500/S.sens,thrBass=750/S.sens,old=hist.length&&now-hist[0].t>=.05?hist[0].s:new Float32Array(128); // the scores ~100 ms ago
  let best=0;heardTop=null;
  for(let m=LO;m<=HI;m++){
   const v=score[m];
   if(v<(m<48?thrBass:thr)||v<score[m-1]||v<score[m+1])continue; // the key thump lifts neighbours too; a step that needs two adjacent keys accepts either
+  const f0=440*2**((m-69)/12);
+  if((m<48?Math.min(contrast(2*f0),contrast(3*f0)):contrast(f0))<20)continue; // tuned on the owner's two recordings: 40 already lost real notes
   if(v>best){best=v;heardTop=m}
   if(v>old[m]*1.5&&now-lastOn[m]>.25){lastOn[m]=now;onsets.push({m,t:prevT?(now+prevT)/2:now})} // struck between the last frame and this one
  }
@@ -255,7 +263,7 @@ function begin(kind){
  if(innerHeight<520)$('stage').scrollIntoView({behavior:'smooth'}); // phone held sideways: the notes fill the screen
 }
 function stop(){if(G)G=null;$('stop').hidden=true;$('skip').hidden=true;idle()}
-function related(a,b){const d=Math.abs(a-b);return d===0||d===12||d===19||d===24}
+function related(a,b){return [0,12,19,24,28,31,34,36].includes(Math.abs(a-b))} // the key itself or its 2nd-8th partial
 function update(now,dt){
  if(!G)return;
  const st=G.steps[G.idx];
